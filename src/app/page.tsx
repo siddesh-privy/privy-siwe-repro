@@ -27,7 +27,8 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [currentStep, setCurrentStep] = useState(1);
-  const [autoLogoutOnWalletChange, setAutoLogoutOnWalletChange] = useState(true);
+  const [autoReconnectEnabled, setAutoReconnectEnabled] = useState(true);
+  const [pendingSiweLogin, setPendingSiweLogin] = useState(false);
 
   // Privy hooks
   const { authenticated, ready, user, logout } = usePrivy();
@@ -57,11 +58,11 @@ export default function Home() {
   };
 
   // ============================================
-  // AUTO-LOGOUT: Detect wallet address changes
+  // AUTO-RECONNECT: Detect wallet address changes
   // ============================================
   // When authenticated, track the current address.
   // If the wagmi address changes (user switches account in MetaMask),
-  // automatically logout so user can manually login with new wallet.
+  // automatically logout and trigger new SIWE login.
   useEffect(() => {
     // Update the tracked address when user authenticates
     if (authenticated && address) {
@@ -70,7 +71,7 @@ export default function Home() {
   }, [authenticated, address]);
 
   useEffect(() => {
-    if (!autoLogoutOnWalletChange || !ready) return;
+    if (!autoReconnectEnabled || !ready) return;
 
     const handleAddressChange = async () => {
       // Only trigger if:
@@ -85,7 +86,7 @@ export default function Home() {
         lastAddress &&
         wagmiAddress.toLowerCase() !== lastAddress.toLowerCase()
       ) {
-        log("🔄 AUTO-LOGOUT: Wallet address changed!");
+        log("🔄 AUTO-RECONNECT: Wallet address changed!");
         log(`   Previous: ${lastAddress.slice(0, 8)}...`);
         log(`   New: ${wagmiAddress.slice(0, 8)}...`);
         log("   Logging out from Privy...");
@@ -99,19 +100,79 @@ export default function Home() {
 
           // Logout from Privy
           await logout();
-          log("   ✅ Logout complete - click 'SIWE Login' to authenticate with new wallet");
+          log("   Logout complete");
+
+          // Trigger SIWE login with new wallet
+          setPendingSiweLogin(true);
         } catch (e) {
           const errorMessage = e instanceof Error ? e.message : String(e);
           log(`   ❌ Auto-logout failed: ${errorMessage}`);
           setError(errorMessage);
-        } finally {
           setIsLoading(false);
         }
       }
     };
 
     handleAddressChange();
-  }, [wagmiAddress, authenticated, ready, autoLogoutOnWalletChange, logout, log]);
+  }, [wagmiAddress, authenticated, ready, autoReconnectEnabled, logout, log]);
+
+  // Handle pending SIWE login after logout
+  const isPerformingSiweLoginRef = useRef(false);
+
+  useEffect(() => {
+    if (!pendingSiweLogin || !ready || authenticated) return;
+    
+    // Prevent multiple executions
+    if (isPerformingSiweLoginRef.current) return;
+
+    // Find the current external wallet
+    const currentWallet = wallets.find((w) => w.walletClientType !== "privy");
+    if (!currentWallet) {
+      // Wallet not available yet, wait for it
+      return;
+    }
+
+    const performSiweLogin = async () => {
+      // Double-check to prevent race conditions
+      if (isPerformingSiweLoginRef.current) return;
+      isPerformingSiweLoginRef.current = true;
+      
+      // Clear pending flag immediately to prevent re-triggers
+      setPendingSiweLogin(false);
+
+      log("   Starting SIWE login with new wallet...");
+      log(`   Address: ${currentWallet.address.slice(0, 8)}...`);
+
+      try {
+        const chainId = 1;
+        const message = await generateSiweMessage({
+          address: currentWallet.address,
+          chainId: `eip155:${chainId}` as `eip155:${number}`,
+        });
+
+        const provider = await currentWallet.getEthereumProvider();
+        const signature = await provider.request({
+          method: "personal_sign",
+          params: [message, currentWallet.address],
+        });
+
+        await loginWithSiwe({ message, signature: signature as string });
+        log("   ✅ AUTO-RECONNECT: SIWE login successful!");
+
+        // Update the tracked address
+        lastAuthenticatedAddressRef.current = currentWallet.address;
+      } catch (e) {
+        const errorMessage = e instanceof Error ? e.message : String(e);
+        log(`   ❌ Auto SIWE login failed: ${errorMessage}`);
+        setError(errorMessage);
+      } finally {
+        setIsLoading(false);
+        isPerformingSiweLoginRef.current = false;
+      }
+    };
+
+    performSiweLogin();
+  }, [pendingSiweLogin, ready, authenticated, wallets, generateSiweMessage, loginWithSiwe, log]);
 
   // Step 1 & 4: Connect wallet via Privy modal
   const handleConnect = async () => {
@@ -276,29 +337,35 @@ export default function Home() {
         Wallet → SIWE Login
       </p>
 
-      {/* Auto-Logout Toggle */}
+      {/* Auto-Reconnect Toggle */}
       <div className="bg-purple-50 p-4 rounded-lg mb-5 border border-purple-200 shadow-sm">
         <div className="flex items-center justify-between">
           <div>
             <h3 className="font-semibold text-purple-900">
-              Auto-Logout on Wallet Change
+              Auto-Reconnect on Wallet Change
             </h3>
             <p className="text-sm text-purple-700 mt-1">
               When enabled, switching accounts in MetaMask will automatically
-              logout from Privy. You can then manually click SIWE Login.
+              logout and re-authenticate with SIWE using the new wallet.
             </p>
           </div>
           <button
-            onClick={() => setAutoLogoutOnWalletChange(!autoLogoutOnWalletChange)}
+            onClick={() => setAutoReconnectEnabled(!autoReconnectEnabled)}
             className={`px-4 py-2 rounded-lg font-medium transition-all ${
-              autoLogoutOnWalletChange
+              autoReconnectEnabled
                 ? "bg-purple-500 text-white hover:bg-purple-600"
                 : "bg-gray-200 text-gray-700 hover:bg-gray-300"
             }`}
           >
-            {autoLogoutOnWalletChange ? "Enabled" : "Disabled"}
+            {autoReconnectEnabled ? "Enabled" : "Disabled"}
           </button>
         </div>
+        {pendingSiweLogin && (
+          <div className="mt-3 text-sm text-purple-700 flex items-center gap-2">
+            <div className="animate-spin h-4 w-4 border-2 border-purple-500 border-t-transparent rounded-full" />
+            Signing in with new wallet...
+          </div>
+        )}
       </div>
 
       {/* Current State */}
