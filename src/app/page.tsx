@@ -7,21 +7,27 @@
  * 3. Logout & Disconnect
  * 4. Connect wallet B
  * 5. Login with SIWE (wallet B)
+ *
+ * NEW: Auto-reconnect feature
+ * When wallet address changes in MetaMask while authenticated,
+ * automatically logout and prompt for new SIWE login.
  */
 
-import { useState } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import {
   useConnectWallet,
   useLoginWithSiwe,
   usePrivy,
   useWallets,
 } from "@privy-io/react-auth";
+import { useAccount } from "wagmi";
 
 export default function Home() {
   const [logs, setLogs] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [currentStep, setCurrentStep] = useState(1);
+  const [autoLogoutOnWalletChange, setAutoLogoutOnWalletChange] = useState(true);
 
   // Privy hooks
   const { authenticated, ready, user, logout } = usePrivy();
@@ -29,20 +35,83 @@ export default function Home() {
   const { generateSiweMessage, loginWithSiwe } = useLoginWithSiwe();
   const { wallets } = useWallets();
 
+  // Wagmi hook to detect account changes
+  const { address: wagmiAddress } = useAccount();
+
+  // Track the last authenticated address to detect changes
+  const lastAuthenticatedAddressRef = useRef<string | null>(null);
+
   // Get external wallet (not embedded)
   const externalWallet = wallets.find((w) => w.walletClientType !== "privy");
   const address = externalWallet?.address;
 
-  const log = (msg: string) => {
+  const log = useCallback((msg: string) => {
     const time = new Date().toISOString().split("T")[1].split(".")[0];
     setLogs((prev) => [...prev, `[${time}] ${msg}`]);
     console.log(`[${time}] ${msg}`);
-  };
+  }, []);
 
   const clearLogs = () => {
     setLogs([]);
     setError(null);
   };
+
+  // ============================================
+  // AUTO-LOGOUT: Detect wallet address changes
+  // ============================================
+  // When authenticated, track the current address.
+  // If the wagmi address changes (user switches account in MetaMask),
+  // automatically logout so user can manually login with new wallet.
+  useEffect(() => {
+    // Update the tracked address when user authenticates
+    if (authenticated && address) {
+      lastAuthenticatedAddressRef.current = address;
+    }
+  }, [authenticated, address]);
+
+  useEffect(() => {
+    if (!autoLogoutOnWalletChange || !ready) return;
+
+    const handleAddressChange = async () => {
+      // Only trigger if:
+      // 1. User was authenticated
+      // 2. We have a new wagmi address
+      // 3. The new address is different from the authenticated address
+      const lastAddress = lastAuthenticatedAddressRef.current;
+
+      if (
+        authenticated &&
+        wagmiAddress &&
+        lastAddress &&
+        wagmiAddress.toLowerCase() !== lastAddress.toLowerCase()
+      ) {
+        log("🔄 AUTO-LOGOUT: Wallet address changed!");
+        log(`   Previous: ${lastAddress.slice(0, 8)}...`);
+        log(`   New: ${wagmiAddress.slice(0, 8)}...`);
+        log("   Logging out from Privy...");
+
+        setIsLoading(true);
+        setError(null);
+
+        try {
+          // Clear the tracked address before logout
+          lastAuthenticatedAddressRef.current = null;
+
+          // Logout from Privy
+          await logout();
+          log("   ✅ Logout complete - click 'SIWE Login' to authenticate with new wallet");
+        } catch (e) {
+          const errorMessage = e instanceof Error ? e.message : String(e);
+          log(`   ❌ Auto-logout failed: ${errorMessage}`);
+          setError(errorMessage);
+        } finally {
+          setIsLoading(false);
+        }
+      }
+    };
+
+    handleAddressChange();
+  }, [wagmiAddress, authenticated, ready, autoLogoutOnWalletChange, logout, log]);
 
   // Step 1 & 4: Connect wallet via Privy modal
   const handleConnect = async () => {
@@ -207,39 +276,92 @@ export default function Home() {
         Wallet → SIWE Login
       </p>
 
+      {/* Auto-Logout Toggle */}
+      <div className="bg-purple-50 p-4 rounded-lg mb-5 border border-purple-200 shadow-sm">
+        <div className="flex items-center justify-between">
+          <div>
+            <h3 className="font-semibold text-purple-900">
+              Auto-Logout on Wallet Change
+            </h3>
+            <p className="text-sm text-purple-700 mt-1">
+              When enabled, switching accounts in MetaMask will automatically
+              logout from Privy. You can then manually click SIWE Login.
+            </p>
+          </div>
+          <button
+            onClick={() => setAutoLogoutOnWalletChange(!autoLogoutOnWalletChange)}
+            className={`px-4 py-2 rounded-lg font-medium transition-all ${
+              autoLogoutOnWalletChange
+                ? "bg-purple-500 text-white hover:bg-purple-600"
+                : "bg-gray-200 text-gray-700 hover:bg-gray-300"
+            }`}
+          >
+            {autoLogoutOnWalletChange ? "Enabled" : "Disabled"}
+          </button>
+        </div>
+      </div>
+
       {/* Current State */}
       <div className="bg-white p-4 rounded-lg mb-5 border border-gray-200 shadow-sm">
-        <h3 className="font-semibold mb-3">Current State</h3>
-        <div className="font-mono text-sm leading-relaxed grid grid-cols-2 gap-2">
-          <div>
-            privy ready: <b>{String(ready)}</b>
+        <h3 className="font-semibold mb-3 text-gray-900">Current State</h3>
+        <div className="text-sm leading-relaxed space-y-2">
+          <div className="grid grid-cols-2 gap-4">
+            <div className="flex justify-between items-center bg-gray-50 px-3 py-2 rounded">
+              <span className="text-gray-600">Privy Ready:</span>
+              <span className="font-semibold text-gray-900">{String(ready)}</span>
+            </div>
+            <div className="flex justify-between items-center bg-gray-50 px-3 py-2 rounded">
+              <span className="text-gray-600">Authenticated:</span>
+              <span className={`font-semibold ${authenticated ? "text-green-600" : "text-red-600"}`}>
+                {String(authenticated)}
+              </span>
+            </div>
           </div>
-          <div>
-            authenticated:{" "}
-            <b className={authenticated ? "text-green-600" : "text-red-600"}>
-              {String(authenticated)}
-            </b>
+          
+          <div className="flex justify-between items-center bg-blue-50 px-3 py-2 rounded">
+            <span className="text-gray-700 font-medium">Privy User ID:</span>
+            <span className={`font-mono text-xs ${user?.id ? "text-blue-700" : "text-gray-400"}`}>
+              {user?.id || "not logged in"}
+            </span>
           </div>
-          <div>
-            total wallets: <b>{wallets.length}</b>
+
+          <div className="grid grid-cols-2 gap-4">
+            <div className="flex justify-between items-center bg-gray-50 px-3 py-2 rounded">
+              <span className="text-gray-600">Total Wallets:</span>
+              <span className="font-semibold text-gray-900">{wallets.length}</span>
+            </div>
+            <div className="flex justify-between items-center bg-gray-50 px-3 py-2 rounded">
+              <span className="text-gray-600">External Wallet:</span>
+              <span className="font-mono text-xs text-gray-900">
+                {address ? `${address.slice(0, 6)}...${address.slice(-4)}` : "none"}
+              </span>
+            </div>
           </div>
-          <div>
-            external wallet:{" "}
-            <b>
-              {address
-                ? `${address.slice(0, 6)}...${address.slice(-4)}`
-                : "none"}
-            </b>
+
+          <div className="grid grid-cols-2 gap-4">
+            <div className="flex justify-between items-center bg-blue-50 px-3 py-2 rounded">
+              <span className="text-gray-600">Wagmi Address:</span>
+              <span className="font-mono text-xs text-blue-700">
+                {wagmiAddress ? `${wagmiAddress.slice(0, 6)}...${wagmiAddress.slice(-4)}` : "none"}
+              </span>
+            </div>
+            <div className="flex justify-between items-center bg-purple-50 px-3 py-2 rounded">
+              <span className="text-gray-600">Tracked Auth:</span>
+              <span className="font-mono text-xs text-purple-700">
+                {lastAuthenticatedAddressRef.current
+                  ? `${lastAuthenticatedAddressRef.current.slice(0, 6)}...${lastAuthenticatedAddressRef.current.slice(-4)}`
+                  : "none"}
+              </span>
+            </div>
           </div>
-          <div className="col-span-2">
-            linked wallets:{" "}
-            <b>
+
+          <div className="flex justify-between items-center bg-gray-50 px-3 py-2 rounded">
+            <span className="text-gray-600">Linked Wallets:</span>
+            <span className="font-mono text-xs text-gray-900">
               {linkedWallets.length > 0
-                ? linkedWallets
-                    .map((w) => `${w.slice(0, 6)}...${w.slice(-4)}`)
-                    .join(", ")
+                ? linkedWallets.map((w) => `${w.slice(0, 6)}...${w.slice(-4)}`).join(", ")
                 : "none"}
-            </b>
+            </span>
           </div>
         </div>
       </div>
